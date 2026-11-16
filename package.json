@@ -1,0 +1,139 @@
+{
+  "name": "claude-status",
+  "displayName": "Claude Status",
+  "description": "Shows the real-time operational status of Claude and other services in the VS Code status bar with notifications, uptime tracking, incident history, and multi-provider support.",
+  "version": "2.0.0",
+  "publisher": "muhammad-mustaqeem",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "claude",
+    "anthropic",
+    "status",
+    "monitoring",
+    "uptime",
+    "incidents"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "claude-status.refresh",
+        "title": "Claude Status: Refresh"
+      },
+      {
+        "command": "claude-status.openStatusPage",
+        "title": "Claude Status: Open Status Page"
+      },
+      {
+        "command": "claude-status.incidentHistory",
+        "title": "Claude Status: Recent Incidents"
+      },
+      {
+        "command": "claude-status.filterComponents",
+        "title": "Claude Status: Filter Components"
+      }
+    ],
+    "configuration": {
+      "title": "Claude Status",
+      "properties": {
+        "claudeStatus.pollingIntervalSeconds": {
+          "type": "number",
+          "default": 300,
+          "minimum": 30,
+          "description": "How often to check status (in seconds). Automatically drops to 30s during active incidents."
+        },
+        "claudeStatus.showComponentDetails": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show individual component statuses when clicking the status bar item."
+        },
+        "claudeStatus.notifications.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show desktop notifications when service status changes."
+        },
+        "claudeStatus.notifications.onDegraded": {
+          "type": "boolean",
+          "default": true,
+          "description": "Notify when a service becomes degraded or experiences an outage."
+        },
+        "claudeStatus.notifications.onRecovered": {
+          "type": "boolean",
+          "default": true,
+          "description": "Notify when a service recovers to operational."
+        },
+        "claudeStatus.notifications.onMaintenance": {
+          "type": "boolean",
+          "default": true,
+          "description": "Notify about upcoming scheduled maintenance (within 24 hours)."
+        },
+        "claudeStatus.filteredComponents": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Component names to monitor (e.g. [\"Claude API (api.anthropic.com)\", \"Claude Code\"]). Empty array means show all."
+        },
+        "claudeStatus.statusBar.format": {
+          "type": "string",
+          "enum": ["icon", "icon-label", "icon-label-detail"],
+          "default": "icon-label",
+          "enumDescriptions": [
+            "Show only the status icon",
+            "Show icon and status label (e.g. '✓ Claude: Operational')",
+            "Show icon, label, and the name of the worst affected component"
+          ],
+          "description": "What to display in the status bar."
+        },
+        "claudeStatus.statusBar.alignment": {
+          "type": "string",
+          "enum": ["left", "right"],
+          "default": "right",
+          "description": "Status bar alignment."
+        },
+        "claudeStatus.statusBar.priority": {
+          "type": "number",
+          "default": 0,
+          "description": "Status bar item priority (higher = closer to the edge)."
+        },
+        "claudeStatus.providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Display name for this provider."
+              },
+              "url": {
+                "type": "string",
+                "description": "Base URL of the Atlassian Statuspage (e.g. https://status.openai.com)."
+              }
+            },
+            "required": ["name", "url"]
+          },
+          "default": [],
+          "description": "Additional Statuspage-compatible providers to monitor alongside Claude (e.g. OpenAI, GitHub)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  }
+}
