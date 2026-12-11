@@ -8,7 +8,8 @@ See if Claude is up without leaving your editor. Claude Status puts the live sta
 - **Smart polling.** Checks every 5 minutes, then every 30 seconds while an incident is active.
 - **Notifications.** Get alerted on outages, recoveries, and maintenance scheduled within the next 24 hours.
 - **Component details.** Click the status bar item to see each component (Claude API, Claude Code, claude.ai and so on).
-- **Uptime tracking and incident history.** See recent incidents and how reliable each provider has been.
+- **Uptime tracking and incident history.** See recent incidents, and each provider's observed uptime over the last 30 days: the share of time VS Code saw it without a major or critical outage. Time when VS Code was closed isn't counted.
+- **Honest when offline.** If a status page can't be reached, the status bar shows **Unknown** instead of a stale or made-up status.
 - **Multiple providers.** Add OpenAI, GitHub or any other Atlassian Statuspage URL and watch them all together.
 
 ## Commands
@@ -29,20 +30,23 @@ See if Claude is up without leaving your editor. Claude Status puts the live sta
 | `claudeStatus.notifications.onDegraded` | `true` | Notify on degraded performance or outages |
 | `claudeStatus.notifications.onRecovered` | `true` | Notify when a service recovers |
 | `claudeStatus.notifications.onMaintenance` | `true` | Notify about maintenance in the next 24h |
-| `claudeStatus.filteredComponents` | `[]` | Only watch these components. Empty means all. |
+| `claudeStatus.showComponentDetails` | `true` | Clicking the status bar shows component details (otherwise opens the status page) |
+| `claudeStatus.filteredComponents` | `[]` | Only watch these components, as `Provider::Component`. The color and notifications follow the filter. Empty means all. |
 | `claudeStatus.statusBar.format` | `icon-label` | What the status bar item shows |
 | `claudeStatus.statusBar.alignment` | `right` | Left or right side of the status bar |
-| `claudeStatus.providers` | `[]` | Extra providers, e.g. `{ "name": "OpenAI", "url": "https://status.openai.com" }` |
+| `claudeStatus.statusBar.priority` | `0` | Position within that side (higher = closer to the edge) |
+| `claudeStatus.providers` | `[]` | Extra providers, e.g. `{ "name": "OpenAI", "url": "https://status.openai.com" }`. User settings only; names must be unique. |
 
 ## Build from source
 
 ```bash
 npm install
 npm run compile
+npm test          # unit tests for src/core.ts (node:test, no extra deps)
 npx vsce package   # creates claude-status-x.y.z.vsix
 code --install-extension claude-status-*.vsix
 ```
 
 ## Tech
 
-TypeScript and the VS Code extension API. No runtime dependencies. Status data comes from the public Statuspage API.
+TypeScript and the VS Code extension API. No runtime dependencies. `src/core.ts` holds the decision logic and has no `vscode` import, so it is unit-tested with plain Node; `src/extension.ts` wires it to VS Code. Status data comes from the public Statuspage API.

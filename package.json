@@ -2,7 +2,7 @@
   "name": "claude-status",
   "displayName": "Claude Status",
   "description": "Shows the real-time operational status of Claude and other services in the VS Code status bar with notifications, uptime tracking, incident history, and multi-provider support.",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "publisher": "muhammad-mustaqeem",
   "engines": {
     "vscode": "^1.85.0"
@@ -77,13 +77,19 @@
         },
         "claudeStatus.filteredComponents": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
-          "description": "Component names to monitor (e.g. [\"Claude API (api.anthropic.com)\", \"Claude Code\"]). Empty array means show all."
+          "description": "Components to monitor, as \"Provider::Component\" (e.g. [\"Claude::Claude Code\"]). Use the \"Claude Status: Filter Components\" command to pick them. A provider with none of its components listed is monitored in full. The status bar color and notifications follow this filter. Empty array means monitor everything."
         },
         "claudeStatus.statusBar.format": {
           "type": "string",
-          "enum": ["icon", "icon-label", "icon-label-detail"],
+          "enum": [
+            "icon",
+            "icon-label",
+            "icon-label-detail"
+          ],
           "default": "icon-label",
           "enumDescriptions": [
             "Show only the status icon",
@@ -94,7 +100,10 @@
         },
         "claudeStatus.statusBar.alignment": {
           "type": "string",
-          "enum": ["left", "right"],
+          "enum": [
+            "left",
+            "right"
+          ],
           "default": "right",
           "description": "Status bar alignment."
         },
@@ -117,10 +126,14 @@
                 "description": "Base URL of the Atlassian Statuspage (e.g. https://status.openai.com)."
               }
             },
-            "required": ["name", "url"]
+            "required": [
+              "name",
+              "url"
+            ]
           },
           "default": [],
-          "description": "Additional Statuspage-compatible providers to monitor alongside Claude (e.g. OpenAI, GitHub)."
+          "scope": "application",
+          "description": "Additional Statuspage-compatible providers to monitor alongside Claude (e.g. OpenAI, GitHub). Names must be unique; duplicates are ignored. User settings only."
         }
       }
     }
@@ -129,7 +142,8 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package"
+    "package": "vsce package",
+    "test": "npm run compile && node --test \"out/test/**/*.test.js\""
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
