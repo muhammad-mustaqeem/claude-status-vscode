@@ -1,88 +1,36 @@
 import * as vscode from "vscode";
-import * as https from "https";
+import {
+  CLAUDE_PROVIDER,
+  componentKey,
+  DAY_MS,
+  decideNotification,
+  fetchJSON,
+  filterComponents as filterFor,
+  formatDuration,
+  formatStatus,
+  formatTimeAgo,
+  INCIDENT_POLL_SECONDS,
+  IncidentsResponse,
+  indicatorFor,
+  isMonitored,
+  maintenanceDue,
+  md,
+  normalizeProviders,
+  previousIndicator,
+  ProviderConfig,
+  pruneNotified,
+  recordSpan,
+  ScheduledMaintenance,
+  SeenState,
+  Span,
+  StatusComponent,
+  StatusSummary,
+  UPTIME_RETENTION_DAYS,
+  uptimePercent,
+  worstOf,
+} from "./core";
 
-// ─── Types ───────────────────────────────────────────────────
-
-interface StatusPage {
-  id: string;
-  name: string;
-  url: string;
-  updated_at: string;
-}
-
-interface StatusComponent {
-  id: string;
-  name: string;
-  status: string;
-  created_at: string;
-  updated_at: string;
-}
-
-interface Incident {
-  id: string;
-  name: string;
-  status: string;
-  impact: string;
-  created_at: string;
-  updated_at: string;
-  resolved_at: string | null;
-  incident_updates?: Array<{
-    id: string;
-    status: string;
-    body: string;
-    created_at: string;
-  }>;
-}
-
-interface ScheduledMaintenance {
-  id: string;
-  name: string;
-  status: string;
-  impact: string;
-  scheduled_for: string;
-  scheduled_until: string;
-}
-
-interface StatusSummary {
-  page: StatusPage;
-  status: {
-    indicator: string;
-    description: string;
-  };
-  components: StatusComponent[];
-  incidents: Incident[];
-  scheduled_maintenances: ScheduledMaintenance[];
-}
-
-interface IncidentsResponse {
-  page: StatusPage;
-  incidents: Incident[];
-}
-
-interface ProviderConfig {
-  name: string;
-  url: string;
-}
-
-interface UptimeRecord {
-  timestamp: number;
-  indicator: string;
-}
-
-// ─── Constants ───────────────────────────────────────────────
-
-const CLAUDE_PROVIDER: ProviderConfig = {
-  name: "Claude",
-  url: "https://status.claude.com",
-};
-
-const INDICATOR_SEVERITY: Record<string, number> = {
-  none: 0,
-  maintenance: 1,
-  minor: 2,
-  major: 3,
-  critical: 4,
-};
+// ─── Presentation tables ─────────────────────────────────────
 
 const INDICATOR_MAP: Record<string, { icon: string; label: string }> = {
   none: { icon: "$(check)", label: "Operational" },
@@ -100,83 +48,6 @@ const COMPONENT_STATUS_ICON: Record<string, string> = {
   under_maintenance: "$(wrench)",
 };
 
-const INCIDENT_POLL_SECONDS = 30;
-const UPTIME_RETENTION_DAYS = 30;
-
-// ─── Helpers ─────────────────────────────────────────────────
-
-function fetchJSON<T>(url: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const req = https.get(
-      url,
-      { headers: { Accept: "application/json" } },
-      (res) => {
-        if (
-          res.statusCode &&
-          res.statusCode >= 300 &&
-          res.statusCode < 400 &&
-          res.headers.location
-        ) {
-          fetchJSON<T>(res.headers.location).then(resolve, reject);
-          return;
-        }
-        if (res.statusCode !== 200) {
-          reject(new Error(`HTTP ${res.statusCode}`));
-          return;
-        }
-        let data = "";
-        res.on("data", (chunk: string) => {
-          data += chunk;
-        });
-        res.on("end", () => {
-          try {
-            resolve(JSON.parse(data));
-          } catch {
-            reject(new Error("Failed to parse response"));
-          }
-        });
-      },
-    );
-    req.on("error", reject);
-    req.setTimeout(10000, () => {
-      req.destroy();
-      reject(new Error("Request timed out"));
-    });
-  });
-}
-
-function formatStatus(status: string): string {
-  return status.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-function formatTimeAgo(dateStr: string): string {
-  const diff = Date.now() - new Date(dateStr).getTime();
-  const minutes = Math.floor(diff / 60000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
-
-function formatDuration(ms: number): string {
-  const minutes = Math.floor(ms / 60000);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${minutes % 60}m`;
-  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
-}
-
-function worstOf(indicators: string[]): string {
-  let worst = "none";
-  for (const ind of indicators) {
-    if ((INDICATOR_SEVERITY[ind] ?? 0) > (INDICATOR_SEVERITY[worst] ?? 0)) {
-      worst = ind;
-    }
-  }
-  return worst;
-}
-
 function cfg(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration("claudeStatus");
 }
@@ -185,13 +56,26 @@ function cfg(): vscode.WorkspaceConfiguration {
 
 export function activate(context: vscode.ExtensionContext) {
   // ── State ────────────────────────────────────────────────
+  // In-memory, per window. Anything several windows must agree on (what was
+  // last announced, uptime) lives in globalState instead.
   const summaries = new Map<string, StatusSummary>();
-  const prevIndicators = new Map<string, string>();
-  const notifiedMaintenanceIds = new Set<string>(
-    context.globalState.get<string[]>("notifiedMaintenances", []),
-  );
+  // When each provider last answered, and why it last failed. A provider with
+  // no recent answer is "stale": its old summary must not count as current.
+  const lastOk = new Map<string, number>();
+  const lastError = new Map<string, string>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let activePollInterval = 0;
+  let inflight: Promise<number> | undefined;
+
+  /** How long without an answer before data counts as out of date. */
+  function staleAfterMs(): number {
+    return 3 * Math.max(activePollInterval, INCIDENT_POLL_SECONDS * 1000);
+  }
+
+  function isStale(provider: ProviderConfig): boolean {
+    const ok = lastOk.get(provider.name);
+    return ok === undefined || Date.now() - ok > staleAfterMs();
+  }
 
   // ── Status bar item (recreated on alignment/priority change) ──
   function makeStatusBarItem(): vscode.StatusBarItem {
@@ -214,139 +98,182 @@ export function activate(context: vscode.ExtensionContext) {
 
   // ── Providers ────────────────────────────────────────────
   function getProviders(): ProviderConfig[] {
-    const extra = cfg().get<ProviderConfig[]>("providers", []);
-    return [CLAUDE_PROVIDER, ...extra.filter((p) => p.name && p.url)];
+    return normalizeProviders(cfg().get("providers", []));
+  }
+
+  /** Forget providers that were removed or renamed in settings. */
+  function pruneRemovedProviders(providers: ProviderConfig[]) {
+    const names = new Set(providers.map((p) => p.name));
+    for (const map of [summaries, lastOk, lastError]) {
+      for (const k of map.keys()) if (!names.has(k)) map.delete(k);
+    }
   }
 
   // ── Feature 2: Component filtering ──────────────────────
-  function filterComponents(components: StatusComponent[]): StatusComponent[] {
-    const list = cfg().get<string[]>("filteredComponents", []);
-    if (!list || list.length === 0) return components;
-    return components.filter((c) => list.includes(c.name));
+  function filterSetting(): string[] {
+    const v = cfg().get<unknown>("filteredComponents", []);
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  }
+
+  function filterComponents(
+    provider: string,
+    components: StatusComponent[],
+  ): StatusComponent[] {
+    return filterFor(filterSetting(), provider, components);
   }
 
   // ── Feature 4: Uptime tracking ──────────────────────────
+  // Stored as spans of time per indicator in globalState, shared by every
+  // window, and weighted by duration rather than by number of polls.
   function recordUptime(provider: string, indicator: string) {
-    const key = `uptime:${provider}`;
-    const records: UptimeRecord[] = context.globalState.get(key, []);
-    records.push({ timestamp: Date.now(), indicator });
-    const cutoff = Date.now() - UPTIME_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-    context.globalState.update(
+    const key = `uptimeSpans:${provider}`;
+    const spans = context.globalState.get<Span[]>(key, []);
+    void context.globalState.update(
       key,
-      records.filter((r) => r.timestamp > cutoff),
+      recordSpan(spans, indicator, Date.now(), staleAfterMs()),
     );
   }
 
   function getUptime(provider: string): number | null {
-    const records: UptimeRecord[] = context.globalState.get(
-      `uptime:${provider}`,
-      [],
+    return uptimePercent(
+      context.globalState.get<Span[]>(`uptimeSpans:${provider}`, []),
+      Date.now(),
     );
-    if (records.length < 2) return null;
-    const ok = records.filter((r) => r.indicator === "none").length;
-    return (ok / records.length) * 100;
+  }
+
+  function offerStatusPage(provider: string, shown: Thenable<string | undefined>) {
+    void shown.then((a) => {
+      if (a !== "Open Status Page") return;
+      const p = getProviders().find((x) => x.name === provider);
+      if (p) void vscode.env.openExternal(vscode.Uri.parse(p.url));
+    });
   }
 
   // ── Feature 1: Notifications on status changes ──────────
+  // The last indicator seen is shared through globalState, so with several
+  // windows open only the first one to see a change announces it. It is
+  // updated even while notifications are off, so turning them back on
+  // doesn't replay an old change.
   function notifyStatusChange(provider: string, indicator: string) {
-    if (!cfg().get<boolean>("notifications.enabled", true)) return;
+    const key = `lastSeen:${provider}`;
+    const now = Date.now();
+    const prev = previousIndicator(
+      context.globalState.get<SeenState>(key),
+      now,
+      staleAfterMs(),
+    );
+    void context.globalState.update(key, { indicator, at: now } satisfies SeenState);
+    if (prev === indicator) return;
 
-    const prev = prevIndicators.get(provider);
-    prevIndicators.set(provider, indicator);
-    if (prev === undefined || prev === indicator) return;
+    const decision = decideNotification(prev, indicator, {
+      enabled: cfg().get<boolean>("notifications.enabled", true),
+      onDegraded: cfg().get<boolean>("notifications.onDegraded", true),
+      onRecovered: cfg().get<boolean>("notifications.onRecovered", true),
+      onMaintenance: cfg().get<boolean>("notifications.onMaintenance", true),
+    });
+    if (!decision) return;
 
-    const prevSev = INDICATOR_SEVERITY[prev] ?? 0;
-    const newSev = INDICATOR_SEVERITY[indicator] ?? 0;
     const label = INDICATOR_MAP[indicator]?.label ?? indicator;
-    const prevLabel = INDICATOR_MAP[prev]?.label ?? prev;
-
-    // Degraded
-    if (
-      newSev > prevSev &&
-      cfg().get<boolean>("notifications.onDegraded", true)
-    ) {
-      if (
-        indicator === "maintenance" &&
-        !cfg().get<boolean>("notifications.onMaintenance", true)
-      ) {
-        return;
-      }
-      const showFn =
-        newSev >= 3
-          ? vscode.window.showErrorMessage
-          : vscode.window.showWarningMessage;
-      showFn(
-        `${provider}: ${label} (was ${prevLabel})`,
-        "Open Status Page",
-      ).then((a) => {
-        if (a === "Open Status Page") {
-          const p = getProviders().find((x) => x.name === provider);
-          if (p) vscode.env.openExternal(vscode.Uri.parse(p.url));
-        }
-      });
-    }
-
-    // Recovered
-    if (
-      indicator === "none" &&
-      prevSev > 0 &&
-      cfg().get<boolean>("notifications.onRecovered", true)
-    ) {
-      vscode.window.showInformationMessage(
-        `${provider}: All systems operational again`,
-      );
+    const prevLabel = INDICATOR_MAP[prev!]?.label ?? prev;
+    switch (decision.kind) {
+      case "worse":
+        offerStatusPage(
+          provider,
+          (decision.level === "error"
+            ? vscode.window.showErrorMessage
+            : vscode.window.showWarningMessage)(
+            `${provider}: ${label} (was ${prevLabel})`,
+            "Open Status Page",
+          ),
+        );
+        break;
+      case "maintenance":
+        offerStatusPage(
+          provider,
+          vscode.window.showInformationMessage(
+            `${provider}: Maintenance in progress`,
+            "Open Status Page",
+          ),
+        );
+        break;
+      case "recovered":
+        void vscode.window.showInformationMessage(
+          `${provider}: All systems operational again`,
+        );
+        break;
     }
   }
 
   // ── Feature 5: Scheduled maintenance alerts ─────────────
+  // Announced IDs live in globalState and are re-read every time, so other
+  // windows see them; finished maintenance is pruned.
   function notifyMaintenance(
     provider: string,
     maintenances: ScheduledMaintenance[],
   ) {
+    const now = Date.now();
+    const notified = pruneNotified(
+      context.globalState.get("notifiedMaintenances"),
+      now,
+    );
+    const due = maintenances.filter(
+      (m) => !(m.id in notified) && maintenanceDue(m, now),
+    );
+    for (const m of due) {
+      notified[m.id] = new Date(m.scheduled_until).getTime() || now + DAY_MS;
+    }
+    void context.globalState.update("notifiedMaintenances", notified);
+
     if (!cfg().get<boolean>("notifications.enabled", true)) return;
     if (!cfg().get<boolean>("notifications.onMaintenance", true)) return;
-
-    for (const m of maintenances) {
-      if (notifiedMaintenanceIds.has(m.id)) continue;
-      const startsAt = new Date(m.scheduled_for).getTime();
-      const hoursUntil = (startsAt - Date.now()) / 3_600_000;
-      if (hoursUntil <= 0 || hoursUntil > 24) continue;
-
-      notifiedMaintenanceIds.add(m.id);
-      context.globalState.update("notifiedMaintenances", [
-        ...notifiedMaintenanceIds,
-      ]);
-      vscode.window
-        .showInformationMessage(
-          `${provider}: Maintenance in ${formatDuration(startsAt - Date.now())} — ${m.name}`,
+    for (const m of due) {
+      const startsIn = new Date(m.scheduled_for).getTime() - now;
+      offerStatusPage(
+        provider,
+        vscode.window.showInformationMessage(
+          `${provider}: Maintenance in ${formatDuration(startsIn)} — ${m.name}`,
           "Open Status Page",
-        )
-        .then((a) => {
-          if (a === "Open Status Page") {
-            const p = getProviders().find((x) => x.name === provider);
-            if (p) vscode.env.openExternal(vscode.Uri.parse(p.url));
-          }
-        });
+        ),
+      );
     }
   }
 
   // ── Render status bar ───────────────────────────────────
   function renderStatusBar() {
     const providers = getProviders();
-    const allIndicators = [...summaries.values()].map(
-      (s) => s.status.indicator || "none",
-    );
-    const worst = allIndicators.length > 0 ? worstOf(allIndicators) : "none";
-    const mapping = INDICATOR_MAP[worst] || INDICATOR_MAP["none"];
     const format = cfg().get<string>("statusBar.format", "icon-label");
     const multiProvider = providers.length > 1;
     const brandLabel = multiProvider ? "Services" : "Claude";
 
+    // Only providers that answered recently say anything about "now".
+    const fresh = providers.filter((p) => !isStale(p) && summaries.has(p.name));
+    if (fresh.length === 0) {
+      statusBarItem.text =
+        format === "icon"
+          ? "$(question)"
+          : `$(question) ${brandLabel}: Unknown`;
+      statusBarItem.backgroundColor = undefined;
+      const reasons = providers.map(
+        (p) =>
+          `${p.name} (${p.url}): ${lastError.get(p.name) ?? "no response yet"}`,
+      );
+      statusBarItem.tooltip = `Can't get current status.\n${reasons.join("\n")}\n\nRun "Claude Status: Refresh" to retry.`;
+      return;
+    }
+
+    const filter = filterSetting();
+    const allIndicators = fresh.map((p) =>
+      indicatorFor(filter, p.name, summaries.get(p.name)!),
+    );
+    const worst = worstOf(allIndicators);
+    const mapping = INDICATOR_MAP[worst] || INDICATOR_MAP["none"];
+
     // Feature 9: status bar format
     let worstComponentName = "";
     if (format === "icon-label-detail") {
-      for (const summary of summaries.values()) {
-        for (const comp of filterComponents(summary.components)) {
+      for (const p of fresh) {
+        const summary = summaries.get(p.name)!;
+        for (const comp of filterComponents(p.name, summary.components)) {
           if (comp.status !== "operational") {
             worstComponentName = comp.name;
             break;
@@ -377,34 +304,49 @@ export function activate(context: vscode.ExtensionContext) {
           : undefined;
 
     // ── Rich tooltip ──────────────────────────────────────
+    // Not trusted: everything below comes from remote status pages, so no
+    // command links may run from here. Remote strings go through md().
     const tip = new vscode.MarkdownString("", true);
-    tip.isTrusted = true;
     tip.supportThemeIcons = true;
 
     for (const provider of providers) {
       const summary = summaries.get(provider.name);
-      if (!summary) continue;
+      const stale = isStale(provider);
 
       tip.appendMarkdown(
         multiProvider
-          ? `### $(hubot) ${provider.name}\n\n`
+          ? `### $(hubot) ${md(provider.name)}\n\n`
           : `### $(hubot) Claude Status\n\n`,
       );
-      tip.appendMarkdown(`**${summary.status.description}**\n\n`);
+
+      if (stale) {
+        const ok = lastOk.get(provider.name);
+        tip.appendMarkdown(
+          `$(warning) **Can't reach ${md(provider.url)}** — ${md(lastError.get(provider.name) ?? "no response yet")}` +
+            (ok ? `. Last good data ${formatTimeAgo(ok)}; shown below but not counted.` : "") +
+            `\n\n`,
+        );
+      }
+      if (!summary) {
+        tip.appendMarkdown(`---\n\n`);
+        continue;
+      }
+
+      tip.appendMarkdown(`**${md(summary.status.description)}**\n\n`);
 
       const uptime = getUptime(provider.name);
       if (uptime !== null) {
         tip.appendMarkdown(
-          `$(graph) ${UPTIME_RETENTION_DAYS}-day uptime: **${uptime.toFixed(2)}%**\n\n`,
+          `$(graph) Observed uptime, last ${UPTIME_RETENTION_DAYS} days: **${uptime.toFixed(2)}%**\n\n`,
         );
       }
 
       tip.appendMarkdown(`---\n\n`);
 
-      for (const comp of filterComponents(summary.components)) {
+      for (const comp of filterComponents(provider.name, summary.components)) {
         const icon = COMPONENT_STATUS_ICON[comp.status] || "$(question)";
         tip.appendMarkdown(
-          `${icon} **${comp.name}** — ${formatStatus(comp.status)}\n\n`,
+          `${icon} **${md(comp.name)}** — ${md(formatStatus(comp.status))}\n\n`,
         );
       }
 
@@ -412,7 +354,7 @@ export function activate(context: vscode.ExtensionContext) {
         tip.appendMarkdown(`---\n\n#### $(alert) Active Incidents\n\n`);
         for (const inc of summary.incidents) {
           tip.appendMarkdown(
-            `$(alert) **${inc.name}** (${inc.impact}) — ${formatTimeAgo(inc.created_at)}\n\n`,
+            `$(alert) **${md(inc.name)}** (${md(inc.impact)}) — ${formatTimeAgo(inc.created_at)}\n\n`,
           );
         }
       }
@@ -422,14 +364,15 @@ export function activate(context: vscode.ExtensionContext) {
         for (const m of summary.scheduled_maintenances) {
           const dt = new Date(m.scheduled_for);
           tip.appendMarkdown(
-            `$(wrench) **${m.name}** — ${dt.toLocaleDateString()} ${dt.toLocaleTimeString()}\n\n`,
+            `$(wrench) **${md(m.name)}** — ${dt.toLocaleDateString()} ${dt.toLocaleTimeString()}\n\n`,
           );
         }
       }
 
       tip.appendMarkdown(`---\n\n`);
+      const checked = lastOk.get(provider.name);
       tip.appendMarkdown(
-        `*Updated ${formatTimeAgo(summary.page.updated_at)} — Click for details*\n\n`,
+        `*Checked ${checked ? formatTimeAgo(checked) : "never"} — Click for details*\n\n`,
       );
     }
 
@@ -437,33 +380,65 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   // ── Polling engine ──────────────────────────────────────
-  async function poll() {
+  /**
+   * Fetches every provider; resolves to how many could not be reached.
+   * Calls made while a poll is running share it, so a slow old response
+   * can't land after (and overwrite) a newer one.
+   */
+  function poll(): Promise<number> {
+    inflight ??= pollOnce().finally(() => {
+      inflight = undefined;
+    });
+    return inflight;
+  }
+
+  async function pollOnce(): Promise<number> {
     let anyIncident = false;
+    let failed = 0;
 
     const providers = getProviders();
+    pruneRemovedProviders(providers);
+    const filter = filterSetting();
     const results = await Promise.allSettled(
       providers.map((p) =>
-        fetchJSON<StatusSummary>(`${p.url}/api/v2/summary.json`).then((s) => ({
-          provider: p,
-          summary: s,
-        })),
+        fetchJSON<StatusSummary>(`${p.url}/api/v2/summary.json`),
       ),
     );
 
-    for (const result of results) {
-      if (result.status === "rejected") continue;
-      const { provider, summary } = result.value;
+    for (const [i, result] of results.entries()) {
+      const provider = providers[i];
+      if (result.status === "rejected") {
+        failed++;
+        lastError.set(
+          provider.name,
+          result.reason instanceof Error
+            ? result.reason.message
+            : String(result.reason),
+        );
+        continue;
+      }
+      const summary = result.value;
+      if (!summary?.status || !Array.isArray(summary.components)) {
+        failed++;
+        lastError.set(provider.name, "Response is not a Statuspage summary");
+        continue;
+      }
+      summary.incidents ??= [];
+      summary.scheduled_maintenances ??= [];
+      lastOk.set(provider.name, Date.now());
+      lastError.delete(provider.name);
       summaries.set(provider.name, summary);
 
-      const indicator = summary.status.indicator || "none";
-      recordUptime(provider.name, indicator);
-      notifyStatusChange(provider.name, indicator);
-      notifyMaintenance(provider.name, summary.scheduled_maintenances || []);
+      // Uptime is about the provider; notifications follow the filter.
+      recordUptime(provider.name, summary.status.indicator || "none");
+      notifyStatusChange(provider.name, indicatorFor(filter, provider.name, summary));
+      notifyMaintenance(provider.name, summary.scheduled_maintenances);
       if (summary.incidents.length > 0) anyIncident = true;
     }
 
     renderStatusBar();
     adjustPolling(anyIncident);
+    return failed;
   }
 
   // ── Feature 7: Auto-adjust polling during incidents ─────
@@ -495,10 +470,19 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Refresh
   context.subscriptions.push(
-    vscode.commands.registerCommand("claude-status.refresh", () => {
-      statusBarItem.text = "$(sync~spin) Claude";
-      poll();
-      vscode.window.showInformationMessage("Status refreshed.");
+    vscode.commands.registerCommand("claude-status.refresh", async () => {
+      statusBarItem.text = `$(sync~spin) ${getProviders().length > 1 ? "Services" : "Claude"}`;
+      const total = getProviders().length;
+      const failed = await poll();
+      if (failed === 0) {
+        vscode.window.showInformationMessage("Status refreshed.");
+      } else {
+        vscode.window.showWarningMessage(
+          failed === total
+            ? "Couldn't reach any status page. Status is unknown."
+            : `Couldn't reach ${failed} of ${total} status pages.`,
+        );
+      }
     }),
   );
 
@@ -525,7 +509,8 @@ export function activate(context: vscode.ExtensionContext) {
 
       for (const provider of providers) {
         const summary = summaries.get(provider.name);
-        if (!summary) continue;
+        const stale = isStale(provider);
+        if (!summary && !stale) continue;
 
         if (providers.length > 1) {
           items.push({
@@ -534,10 +519,22 @@ export function activate(context: vscode.ExtensionContext) {
           });
         }
 
+        if (stale) {
+          const ok = lastOk.get(provider.name);
+          items.push({
+            label: `$(warning) Can't reach ${provider.url.replace("https://", "")}`,
+            description: lastError.get(provider.name) ?? "no response yet",
+            detail: ok
+              ? `Last good data ${formatTimeAgo(ok)} — what follows may be out of date`
+              : "No data yet",
+          });
+        }
+        if (!summary) continue;
+
         const uptime = getUptime(provider.name);
         const uptimeStr =
           uptime !== null
-            ? ` | ${UPTIME_RETENTION_DAYS}d uptime: ${uptime.toFixed(2)}%`
+            ? ` | observed ${UPTIME_RETENTION_DAYS}d uptime: ${uptime.toFixed(2)}%`
             : "";
         items.push({
           label: `$(globe) ${summary.status.description}`,
@@ -550,7 +547,7 @@ export function activate(context: vscode.ExtensionContext) {
           kind: vscode.QuickPickItemKind.Separator,
         });
 
-        for (const comp of filterComponents(summary.components)) {
+        for (const comp of filterComponents(provider.name, summary.components)) {
           const icon = COMPONENT_STATUS_ICON[comp.status] || "$(question)";
           items.push({
             label: `${icon} ${comp.name}`,
@@ -760,50 +757,54 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand(
       "claude-status.filterComponents",
       async () => {
-        const allComponents: { label: string; description: string }[] = [];
-        for (const [providerName, summary] of summaries) {
+        const filter = filterSetting();
+        const picks: (vscode.QuickPickItem & { key: string })[] = [];
+        for (const provider of getProviders()) {
+          const summary = summaries.get(provider.name);
+          if (!summary) continue;
           for (const comp of summary.components) {
-            allComponents.push({
+            picks.push({
               label: comp.name,
-              description: providerName,
+              description: provider.name,
+              key: componentKey(provider.name, comp.name),
+              picked: isMonitored(filter, provider.name, summary.components, comp.name),
             });
           }
         }
 
-        if (allComponents.length === 0) {
+        if (picks.length === 0) {
           vscode.window.showInformationMessage(
             "No components loaded yet. Try refreshing first.",
           );
           return;
         }
 
-        const currentFilter = cfg().get<string[]>("filteredComponents", []);
-        const picks = allComponents.map((c) => ({
-          ...c,
-          picked: currentFilter.length === 0 || currentFilter.includes(c.label),
-        }));
-
         const selected = await vscode.window.showQuickPick(picks, {
           title: "Filter Components",
           placeHolder: "Select components to monitor...",
           canPickMany: true,
         });
-
-        if (selected) {
-          const names = selected.map((s) => s.label);
-          const value = names.length === allComponents.length ? [] : names;
-          await cfg().update(
-            "filteredComponents",
-            value,
-            vscode.ConfigurationTarget.Global,
+        if (!selected) return;
+        if (selected.length === 0) {
+          vscode.window.showWarningMessage(
+            "Select at least one component. Nothing was changed.",
           );
-          renderStatusBar();
-          vscode.window.showInformationMessage(
-            value.length === 0
-              ? "Showing all components"
-              : `Monitoring ${value.length} component(s)`,
-          );
+          return;
         }
+
+        const value =
+          selected.length === picks.length ? [] : selected.map((s) => s.key);
+        await cfg().update(
+          "filteredComponents",
+          value,
+          vscode.ConfigurationTarget.Global,
+        );
+        renderStatusBar();
+        vscode.window.showInformationMessage(
+          value.length === 0
+            ? "Monitoring all components"
+            : `Monitoring ${value.length} component(s)`,
+        );
       },
     ),
   );
@@ -826,6 +827,12 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   // ── Go ──────────────────────────────────────────────────
+  // Versions up to 2.0.0 stored one record per poll under `uptime:<name>`.
+  // Those arrays were large and the numbers were skewed; drop them.
+  for (const key of context.globalState.keys()) {
+    if (key.startsWith("uptime:")) void context.globalState.update(key, undefined);
+  }
+
   startPolling();
 
   context.subscriptions.push({
